@@ -1,137 +1,65 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-从分析输出中自动构建指示器配置。
+"""在当前训练折内按 parcel 和 capability 分析的默认规则筛选指标。"""
 
-输入（分析输出根目录，如 results/analysis_output/<MODEL_DATA>）：
-- parcel_level/top_anomalous_parcels.json（含 activation_diff）
-- parcel_level/anomalous_connections.json（含 pos_connections/neg_connections）
-- capability_level/top_anomalous_capabilities.json（含 activation_diff 与名称）
-- capability_level/anomalous_capability_connections.json（含 pos_connections/neg_connections）
+from typing import Dict, List
 
-输出：包含以下字段的配置：
-- pos_parcels / neg_parcels
-- pos_capabilities / neg_capabilities（名称）
-- pos_parcel_pairs / neg_parcel_pairs（(i,j) 对）
-- pos_capability_pairs / neg_capability_pairs（(name_i, name_j) 对）
-"""
+import numpy as np
+from scipy.stats import ttest_ind
 
-import json
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Dict, List, Tuple
+from feature_extractor import IndicatorConfig
 
 
-@dataclass
-class AutoIndicator:
-    pos_parcels: List[int]
-    neg_parcels: List[int]
-    pos_capabilities: List[str]
-    neg_capabilities: List[str]
-    pos_parcel_pairs: List[Tuple[int, int]]
-    neg_parcel_pairs: List[Tuple[int, int]]
-    pos_capability_pairs: List[Tuple[str, str]]
-    neg_capability_pairs: List[Tuple[str, str]]
+def _activation_indicators(correct, incorrect, key, names):
+    """按激活差绝对值排序，保留前 20 项及其余通过 Welch 检验的项。"""
+    x = np.stack([s[key] for s in correct])
+    y = np.stack([s[key] for s in incorrect])
+    delta = y.mean(axis=0) - x.mean(axis=0)
+    p = ttest_ind(y, x, axis=0, equal_var=False).pvalue
+    ranked = np.argsort(np.abs(delta))[::-1]
+    candidates = [i for rank, i in enumerate(ranked) if rank < 20 or p[i] < 0.05]
+    positive = [names[i] for i in candidates if delta[i] > 0][:10]
+    negative = [names[i] for i in candidates if delta[i] < 0][:10]
+    return positive, negative
 
 
-def _load_json(path: Path):
-    with open(path, 'r', encoding='utf-8') as f:
-        return json.load(f)
+def _connection_indicators(correct, incorrect, key, names):
+    """逐行检查连接矩阵上三角，避免复制整折的所有连接矩阵。"""
+    positive, negative = [], []
+    for i in range(len(names) - 1):
+        x = np.stack([s[key][i, i + 1:] for s in correct])
+        y = np.stack([s[key][i, i + 1:] for s in incorrect])
+        delta = y.mean(axis=0) - x.mean(axis=0)
+        p = ttest_ind(y, x, axis=0, equal_var=True).pvalue
+        for offset in np.flatnonzero(p < 0.05):
+            pair = (names[i], names[i + 1 + offset])
+            if delta[offset] > 0:
+                positive.append((delta[offset], pair))
+            elif delta[offset] < 0:
+                negative.append((delta[offset], pair))
+
+    positive.sort(key=lambda item: item[0], reverse=True)
+    negative.sort(key=lambda item: item[0])
+    return [pair for _, pair in positive[:25]], [pair for _, pair in negative[:25]]
 
 
-def build_auto_indicator(analysis_root: str,
-                         top_k_parcel: int = 10,
-                         top_k_capability: int = 10,
-                         top_k_pairs: int = 25) -> AutoIndicator:
-    root = Path(analysis_root)
-    p_parcel_top = root / 'parcel_level' / 'top_anomalous_parcels.json'
-    p_parcel_conn = root / 'parcel_level' / 'anomalous_connections.json'
-    p_cap_top = root / 'capability_level' / 'top_anomalous_capabilities.json'
-    p_cap_conn = root / 'capability_level' / 'anomalous_capability_connections.json'
-
-    if not p_parcel_top.exists():
-        raise FileNotFoundError(f"缺少文件: {p_parcel_top}")
-    if not p_parcel_conn.exists():
-        raise FileNotFoundError(f"缺少文件: {p_parcel_conn}")
-    if not p_cap_top.exists():
-        raise FileNotFoundError(f"缺少文件: {p_cap_top}")
-    if not p_cap_conn.exists():
-        raise FileNotFoundError(f"缺少文件: {p_cap_conn}")
-
-    # 1) parcel 正负列表
-    parcel_top_list = _load_json(p_parcel_top)
-    if not isinstance(parcel_top_list, list):
-        raise ValueError("top_anomalous_parcels.json 应为列表")
-    pos_parcels: List[int] = []
-    neg_parcels: List[int] = []
-    for item in parcel_top_list:
-        pid = int(item.get('parcel_id'))
-        diff = float(item.get('activation_diff', 0.0))
-        if diff > 0:
-            pos_parcels.append(pid)
-        elif diff < 0:
-            neg_parcels.append(pid)
-    pos_parcels = pos_parcels[:top_k_parcel]
-    neg_parcels = neg_parcels[:top_k_parcel]
-
-    # 2) capability 正负列表
-    cap_top_list = _load_json(p_cap_top)
-    if not isinstance(cap_top_list, list):
-        raise ValueError("top_anomalous_capabilities.json 应为列表")
-    pos_caps: List[str] = []
-    neg_caps: List[str] = []
-    for item in cap_top_list:
-        name = item.get('capability_name')
-        diff = float(item.get('activation_diff', 0.0))
-        if not isinstance(name, str):
-            continue
-        if diff > 0:
-            pos_caps.append(name)
-        elif diff < 0:
-            neg_caps.append(name)
-    pos_caps = pos_caps[:top_k_capability]
-    neg_caps = neg_caps[:top_k_capability]
-
-    # 3) parcel 连接正负
-    parcel_conn = _load_json(p_parcel_conn)
-    if not isinstance(parcel_conn, dict) or 'anomalous_connections' not in parcel_conn:
-        raise ValueError("anomalous_connections.json 格式错误")
-    ac = parcel_conn['anomalous_connections']
-    pos_pairs: List[Tuple[int, int]] = []
-    neg_pairs: List[Tuple[int, int]] = []
-    for key, target in [('pos_connections', pos_pairs), ('neg_connections', neg_pairs)]:
-        conns = ac.get(key, [])
-        for item in conns[:top_k_pairs]:
-            pi = item.get('parcel_i', {}).get('id')
-            pj = item.get('parcel_j', {}).get('id')
-            if pi is None or pj is None:
-                continue
-            target.append((int(pi), int(pj)))
-
-    # 4) capability 连接正负（名称对）
-    cap_conn = _load_json(p_cap_conn)
-    if not isinstance(cap_conn, dict) or 'anomalous_connections' not in cap_conn:
-        raise ValueError("anomalous_capability_connections.json 格式错误")
-    ac2 = cap_conn['anomalous_connections']
-    pos_cap_pairs: List[Tuple[str, str]] = []
-    neg_cap_pairs: List[Tuple[str, str]] = []
-    for key, target in [('pos_connections', pos_cap_pairs), ('neg_connections', neg_cap_pairs)]:
-        conns = ac2.get(key, [])
-        for item in conns[:top_k_pairs]:
-            ni = item.get('capability_i', {}).get('name')
-            nj = item.get('capability_j', {}).get('name')
-            if isinstance(ni, str) and isinstance(nj, str):
-                target.append((ni, nj))
-
-    return AutoIndicator(
+def build_training_indicator(correct: List[Dict], incorrect: List[Dict],
+                             cap_names: List[str]) -> IndicatorConfig:
+    """只接收训练折的两组样本。差值方向为 incorrect 减 correct。"""
+    if min(len(correct), len(incorrect)) < 2:
+        raise ValueError("每个训练折的两类样本均需至少两条，才能筛选指标")
+    parcels = range(len(correct[0]["a"]))
+    pos_parcels, neg_parcels = _activation_indicators(correct, incorrect, "a", parcels)
+    pos_caps, neg_caps = _activation_indicators(correct, incorrect, "c", cap_names)
+    pos_pairs, neg_pairs = _connection_indicators(correct, incorrect, "F", parcels)
+    pos_cap_pairs, neg_cap_pairs = _connection_indicators(correct, incorrect, "G", cap_names)
+    return IndicatorConfig(
         pos_parcels=pos_parcels,
         neg_parcels=neg_parcels,
         pos_capabilities=pos_caps,
         neg_capabilities=neg_caps,
-        pos_parcel_pairs=pos_pairs,
-        neg_parcel_pairs=neg_pairs,
-        pos_capability_pairs=pos_cap_pairs,
-        neg_capability_pairs=neg_cap_pairs,
+        wrong_path_pairs=pos_pairs,
+        true_path_pairs=neg_pairs,
+        wrong_capability_pairs=pos_cap_pairs,
+        true_capability_pairs=neg_cap_pairs,
     )
-
-

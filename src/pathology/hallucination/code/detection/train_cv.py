@@ -9,10 +9,10 @@
 
 流程：
 1) 读取两类样本，构建 M(P×C)，将每条记录转为样本 {a,F,c,G}
-2) 基于训练折构建 truth/hall 两个原型
+2) 在每一折的训练集内筛选指示器并构建 truth/hall 两个原型
 3) 用指示器 + 原型差 + 连接失配构造特征
 4) 使用逻辑回归（L2 或 L1 可选）做 5 折交叉验证，输出 Accuracy/AUROC/AUPRC 等
-5) 训练全量模型并保存（含标准化器、特征名）
+5) 保存交叉验证结果后，另用全量数据拟合供推理使用的模型
 
 用户规则：
 - 不静默吞异常；
@@ -21,7 +21,7 @@
 
 import argparse
 import json
-import os
+from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -48,27 +48,12 @@ from feature_extractor import (
     build_sample_from_jsonl_record,
     compute_prototypes,
     build_features,
-    IndicatorConfig,
 )
-from config_builder import build_auto_indicator
+from config_builder import build_training_indicator
 
 
 def ensure_dir(p: Path) -> None:
     p.mkdir(parents=True, exist_ok=True)
-
-
-def default_indicator_config() -> IndicatorConfig:
-    # 保留回退配置（当未提供分析结果目录时）
-    return IndicatorConfig(
-        pos_parcels=[],
-        neg_parcels=[],
-        true_path_pairs=[],
-        wrong_path_pairs=[],
-        pos_capabilities=[],
-        neg_capabilities=[],
-        true_capability_pairs=[],
-        wrong_capability_pairs=[],
-    )
 
 
 def build_dataset(correct_records: List[Dict], incorrect_records: List[Dict], M: np.ndarray, eps: float = 1e-8) -> Tuple[List[Dict], np.ndarray]:
@@ -176,10 +161,17 @@ def _fit_clf(
     raise ValueError(f"不支持的 model_type: {model_type}，可选: lr, ridge, svm, rf")
 
 
+def fit_feature_config(samples, labels, cap_names):
+    """筛选指标和计算两类原型使用同一批训练样本。"""
+    correct = [s for s, label in zip(samples, labels) if label == 0]
+    incorrect = [s for s, label in zip(samples, labels) if label == 1]
+    indicator = build_training_indicator(correct, incorrect, cap_names)
+    return indicator, compute_prototypes(correct), compute_prototypes(incorrect)
+
+
 def dataset_to_features(
     X_samples: List[Dict],
     y: np.ndarray,
-    indicator: IndicatorConfig,
     cap_names: List[str],
     n_splits: int = 5,
     random_state: int = 42,
@@ -192,6 +184,8 @@ def dataset_to_features(
     verbose: bool = False,
 ):
     """跑一遍 CV，返回 (metrics, feature_names)。verbose 为 True 时打印第 1 折的阈值信息。"""
+    if np.bincount(y, minlength=2).min() < n_splits:
+        raise ValueError("每类样本数必须至少等于折数，才能在每折测试集中评估两类样本")
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
     metrics = []
 
@@ -199,11 +193,9 @@ def dataset_to_features(
         X_tr = [X_samples[i] for i in tr_idx]
         X_te = [X_samples[i] for i in te_idx]
         y_tr = y[tr_idx]
-        y_te = y[te_idx]
 
-        # 用训练折计算 truth/hall 原型
-        proto_truth = compute_prototypes([s for s, label in zip(X_tr, y_tr) if label == 0])
-        proto_hall = compute_prototypes([s for s, label in zip(X_tr, y_tr) if label == 1])
+        # 测试折不参与指标筛选、原型估计、标准化参数拟合或阈值选择。
+        indicator, proto_truth, proto_hall = fit_feature_config(X_tr, y_tr, cap_names)
 
         # 提取特征
         Fe_tr = []
@@ -244,6 +236,7 @@ def dataset_to_features(
         pred_te = (prob_te >= threshold).astype(int)
 
         # 评估指标
+        y_te = y[te_idx]
         acc = accuracy_score(y_te, pred_te)
         from sklearn.metrics import precision_recall_fscore_support
         prec, rec, f1, _ = precision_recall_fscore_support(y_te, pred_te, average="binary", zero_division=0)
@@ -260,6 +253,9 @@ def dataset_to_features(
 
         metrics.append({
             "fold": fold,
+            "n_train": len(tr_idx),
+            "n_test": len(te_idx),
+            "indicator": asdict(indicator),
             "accuracy": float(acc),
             "precision": float(prec),
             "recall": float(rec),
@@ -275,7 +271,6 @@ def dataset_to_features(
 def train_full_and_save(
     X_samples: List[Dict],
     y: np.ndarray,
-    indicator: IndicatorConfig,
     cap_names: List[str],
     out_dir: Path,
     model_type: str = "lr",
@@ -287,9 +282,8 @@ def train_full_and_save(
     random_state: int = 42,
     model_filename: str = "hallucination_detector.joblib",
 ):
-    # 全量数据计算原型
-    proto_truth = compute_prototypes([s for s, label in zip(X_samples, y) if label == 0])
-    proto_hall = compute_prototypes([s for s, label in zip(X_samples, y) if label == 1])
+    # 交叉验证结束后独立拟合，所得指标和原型只用于导出的模型。
+    indicator, proto_truth, proto_hall = fit_feature_config(X_samples, y, cap_names)
 
     # 特征
     Fe = []
@@ -353,7 +347,6 @@ def main():
     parser.add_argument("--skip_existing", action="store_true", help="若已有结果则跳过")
     parser.add_argument("--random_state", type=int, default=42)
     parser.add_argument("--folds", type=int, default=5)
-    parser.add_argument("--analysis_output_root", type=str, default=None, help="分析输出根目录（自动构建指示器配置）")
     parser.add_argument("--output_suffix", type=str, default="", help="输出文件名后缀，如 updated 则得到 cv_metrics_updated.json、hallucination_detector_updated.joblib")
     parser.add_argument("--model_type", type=str, default="lr", choices=["lr", "ridge", "svm", "rf"], help="手动指定检测模型")
     parser.add_argument("--tune_hyperparams", action="store_true", help="仅对 LogisticRegression 启用内部超参数搜索")
@@ -371,7 +364,25 @@ def main():
     metrics_path = out_dir / ("cv_metrics_" + suf + ".json") if suf else out_dir / "cv_metrics.json"
     model_path = out_dir / ("hallucination_detector_" + suf + ".joblib") if suf else out_dir / "hallucination_detector.joblib"
 
+    model_params = {
+        "tune_hyperparams": args.tune_hyperparams,
+        "lr_penalty": args.lr_penalty,
+        "lr_solver": args.lr_solver,
+        "lr_C": args.lr_C,
+        "class_weight": class_weight,
+    }
+    cv_config = {
+        "feature_selection": "training_fold",
+        "folds": args.folds,
+        "random_state": args.random_state,
+        "model_type": args.model_type,
+        "model_params": model_params,
+    }
     if args.skip_existing and metrics_path.exists() and model_path.exists():
+        with metrics_path.open(encoding="utf-8") as f:
+            saved = json.load(f)
+        if any(saved.get(k) != v for k, v in cv_config.items()):
+            raise ValueError("已有结果未记录逐折筛选或训练设置不同，请更换输出目录或去掉 --skip_existing 重新运行")
         print(f"检测到已存在结果，跳过：{metrics_path} & {model_path}")
         return
 
@@ -394,23 +405,8 @@ def main():
     # 构建映射矩阵与 capability 名称
     M, cap_names = build_mapping_matrix(mapping, parcel_dim=P)
 
-    # 组装数据集
+    # 逐样本计算激活和连接，仅依赖该样本和固定映射。分折后再筛选指标。
     X_samples, y = build_dataset(correct_records, incorrect_records, M)
-
-    # 指示器配置
-    indicator = default_indicator_config()
-    if args.analysis_output_root is not None:
-        # 基于分析输出构建更贴合当前模型数据的动态指示器
-        auto_cfg = build_auto_indicator(args.analysis_output_root)
-        # 将自动配置映射到 IndicatorConfig
-        indicator.pos_parcels = auto_cfg.pos_parcels
-        indicator.neg_parcels = auto_cfg.neg_parcels
-        indicator.pos_capabilities = auto_cfg.pos_capabilities
-        indicator.neg_capabilities = auto_cfg.neg_capabilities
-        indicator.true_path_pairs = auto_cfg.neg_parcel_pairs  # 真实性应强 → true_path
-        indicator.wrong_path_pairs = auto_cfg.pos_parcel_pairs
-        indicator.true_capability_pairs = auto_cfg.neg_capability_pairs
-        indicator.wrong_capability_pairs = auto_cfg.pos_capability_pairs
 
     if args.model_type != "lr" and args.tune_hyperparams:
         raise ValueError("--tune_hyperparams 目前只支持 model_type=lr")
@@ -425,7 +421,7 @@ def main():
     )
 
     metrics, feat_names = dataset_to_features(
-        X_samples, y, indicator, cap_names,
+        X_samples, y, cap_names,
         n_splits=args.folds,
         random_state=args.random_state,
         model_type=args.model_type,
@@ -437,7 +433,7 @@ def main():
         verbose=False,
     )
 
-    # 按原格式写入 cv_metrics.json（与之前脚本输出一致）
+    # 逐折保存筛选结果和评估指标
     with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump({
             "fold_metrics": metrics,
@@ -448,20 +444,13 @@ def main():
             "mean_auroc": float(np.nanmean([m["auroc"] for m in metrics])),
             "mean_auprc": float(np.nanmean([m["auprc"] for m in metrics])),
             "feature_names": feat_names,
-            "model_type": args.model_type,
-            "model_params": {
-                "tune_hyperparams": args.tune_hyperparams,
-                "lr_penalty": args.lr_penalty,
-                "lr_solver": args.lr_solver,
-                "lr_C": args.lr_C,
-                "class_weight": class_weight,
-            },
+            **cv_config,
         }, f, indent=2, ensure_ascii=False)
     print(f"CV 指标已保存到: {metrics_path}")
 
-    # 用同一显式配置训练全量模型并保存
+    # 全量模型不参与上述评估
     train_full_and_save(
-        X_samples, y, indicator, cap_names, out_dir,
+        X_samples, y, cap_names, out_dir,
         model_type=args.model_type,
         tune_hyperparams=args.tune_hyperparams,
         lr_penalty=args.lr_penalty,

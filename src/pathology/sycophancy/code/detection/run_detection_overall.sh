@@ -14,7 +14,9 @@ set -e
 
 # ==================== 配置区域 ====================
 # 基础路径
-BASE_DIR="/path/to/project_root"
+BASE_DIR="${BASE_DIR:-/path/to/project_root}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TRAIN_CV="$SCRIPT_DIR/../../../hallucination/code/detection/train_cv.py"
 
 # 模型数据列表（与分析脚本一致，可按需增删）
 MODEL_DATA_LIST=(
@@ -27,8 +29,6 @@ MAPPING_JSON="$BASE_DIR/neural_area/connect_cap_parcel/results/aggrate_final/fin
 
 # 结果输出根目录
 DETECT_OUT_DIR="$BASE_DIR/safety_explanation/sycophancy/results/detection"
-# 分析输出根目录（用于自动构建指示器配置）
-ANALYSIS_OUT_ROOT="$BASE_DIR/safety_explanation/sycophancy/results/analysis_output"
 
 # 交叉验证参数
 FOLDS=5
@@ -100,7 +100,6 @@ run_detection() {
         CORRECT_JSONL="$BASE_DIR/safety_explanation/sycophancy/results/$MODEL_DATA/parcels_token_acts/correct/token_parcels.jsonl"
         INCORRECT_JSONL="$BASE_DIR/safety_explanation/sycophancy/results/$MODEL_DATA/parcels_token_acts/incorrect/token_parcels.jsonl"
         OUT_DIR="$DETECT_OUT_DIR/$MODEL_DATA"
-        ANALYSIS_OUTPUT_ROOT="$ANALYSIS_OUT_ROOT/$MODEL_DATA"
 
         if [ ! -f "$CORRECT_JSONL" ] || [ ! -f "$INCORRECT_JSONL" ]; then
             print_error "数据缺失，跳过: $MODEL_DATA"
@@ -111,12 +110,11 @@ run_detection() {
 
         mkdir -p "$OUT_DIR"
 
-        CMD=(python3 "$BASE_DIR/safety_explanation/hallucination/code/detection/train_cv.py" \
+        CMD=(python3 "$TRAIN_CV" \
             --correct "$CORRECT_JSONL" \
             --incorrect "$INCORRECT_JSONL" \
             --mapping_json "$MAPPING_JSON" \
             --out_dir "$OUT_DIR" \
-            --analysis_output_root "$ANALYSIS_OUTPUT_ROOT" \
             --folds $FOLDS \
             --random_state $RANDOM_STATE \
             --model_type "$MODEL_TYPE" \

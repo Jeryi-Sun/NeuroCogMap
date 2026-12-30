@@ -27,7 +27,7 @@ The retained workflow is:
 1. Generate or load task responses from the released raw inputs.
 2. Derive task labels and split normative versus pathological examples.
 3. Extract parcel-level activation signatures.
-4. Run multilevel pathology analysis and detection.
+4. Use the full sample for descriptive comparisons of activation patterns. For [detection](hallucination/code/detection/README_detection.md), the training script selects features separately in each training fold directly from the response activations.
 5. Apply mechanism-guided intervention using the selected pathological parcels.
 
 Generated model outputs, token-level activation caches, cross-validation outputs, and intervention result directories are intentionally excluded from this release.
